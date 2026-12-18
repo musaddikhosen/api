@@ -49,3 +49,10 @@ test('derives business ID from configured merchant URL', () => {
   try { assert.equal(getBusinessId(), '30340'); }
   finally { if (old === undefined) delete process.env.CARRYBEE_FRAUD_URL; else process.env.CARRYBEE_FRAUD_URL = old; }
 });
+
+
+test('finds fraud stats nested inside a merchant XHR JSON response', () => {
+  assert.deepEqual(normalizeFraudPayload({ success: true, payload: { result: { summary: { total_orders: 20, total_delivered: 17, total_cancelled: 3 } } } }), {
+    deliverySuccessRatio: '85%', totalOrders: 20, totalDelivery: 17, totalCancel: 3
+  });
+});

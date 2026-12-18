@@ -21,7 +21,7 @@ const limiter = rateLimit({
   message: { ok: false, error: 'অনেক বেশি অনুরোধ করা হয়েছে। এক মিনিট পরে আবার চেষ্টা করুন।', code: 'RATE_LIMITED' }
 });
 
-app.get('/health', (_req, res) => res.json({ ok: true, service: 'carrybee-fraud-checker', status: 'ready' }));
+app.get('/health', (_req, res) => res.json({ ok: true, service: 'carrybee-fraud-checker', status: 'ready', version: '4.0.0' }));
 
 app.get('/api/check', limiter, async (req, res) => {
   const phone = String(req.query.phone || '').replace(/[\s-]/g, '');

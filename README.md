@@ -1,6 +1,6 @@
 # CarryBee Fraud Checker — Render Edition
 
-Node.js + Playwright service for querying the CarryBee Merchant fraud-checker page. The service first attempts the CarryBee JSON response endpoint used by the merchant page, then falls back to reading the rendered page. It does not fabricate results: if the upstream response cannot be understood, it returns a diagnostic error.
+Node.js + Playwright service for querying the CarryBee Merchant fraud-checker page. The service attempts a candidate JSON endpoint, then observes the merchant page XHR/fetch JSON responses and finally parses rendered text. The candidate endpoint is not assumed to be official or guaranteed. Diagnostic logs include response paths and JSON keys only; they omit query strings, cookies, and response values.
 
 ## Render deployment
 
@@ -47,4 +47,4 @@ npm start
 - `PARSE_FAILED`: the page loaded but visible labels/data could not be parsed. Check Render Logs for a redacted page diagnostic.
 - `UPSTREAM_ERROR` / `TIMEOUT`: check Render Logs and retry later.
 
-This project has unit tests for parsing and response normalization. A successful live lookup still requires a valid CarryBee session and confirmation against the current upstream response format.
+This project has unit tests for parsing and response normalization. A successful live lookup still requires a valid CarryBee session. Check /health for version 4.0.0 after deployment. If PARSE_FAILED remains, share the Render log lines beginning with “CarryBee page diagnostic” after removing any phone number or personal data. Never share Cookie or Storage State.

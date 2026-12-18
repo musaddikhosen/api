@@ -1,7 +1,7 @@
 'use strict';
 const { chromium } = require('playwright');
 const { buildFraudCheckerUrl } = require('./url');
-const { fetchFraudStatsFromApi } = require('./carrybee-api');
+const { fetchFraudStatsFromApi, normalizeFraudPayload } = require('./carrybee-api');
 const { parseStats } = require('./stats');
 
 const MAX_CONCURRENT = Math.max(1, Number(process.env.MAX_CONCURRENT_LOOKUPS || 1));
@@ -41,6 +41,18 @@ async function createContext(browser) {
   return context;
 }
 
+
+function safePath(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    return `${u.hostname}${u.pathname}`; // query strings may contain phone numbers/tokens
+  } catch { return 'unknown'; }
+}
+function topLevelKeys(payload) {
+  if (!payload || typeof payload !== 'object') return [];
+  return Object.keys(payload).slice(0, 30);
+}
+
 async function lookupFraudStats(phone) {
   if (active >= MAX_CONCURRENT) throw new LookupError('BUSY', 'এই মুহূর্তে lookup চলছে। ১৫–৩০ সেকেন্ড পরে আবার চেষ্টা করুন।');
   active++;
@@ -50,19 +62,54 @@ async function lookupFraudStats(phone) {
     // Prefer the portal's JSON data endpoint. This avoids fragile text/label scraping.
     const apiResult = await fetchFraudStatsFromApi(phone);
     if (apiResult.ok) return apiResult.stats;
+    // A 401/403 from the guessed endpoint alone does NOT prove the session is
+    // invalid: the portal may require a CSRF header or use a different endpoint.
+    // Continue into the real browser page; only its redirect/login screen decides auth.
     if (apiResult.reason === 'AUTH') {
-      throw new LookupError('NOT_LOGGED_IN', 'CarryBee API Session গ্রহণ করেনি (401/403)। Render-এর Cookie/Storage State নতুন করে দিন।');
+      console.log('Candidate API endpoint returned auth status; checking the merchant page in Chromium.');
     }
 
-    // Fallback: render the actual merchant page and parse its visible content.
+    // Fallback: render the actual merchant page and inspect its own XHR/fetch responses.
     browser = await chromium.launch({ headless: true, args: ['--no-sandbox', '--disable-dev-shm-usage'] });
     context = await createContext(browser);
     const page = await context.newPage();
     page.setDefaultNavigationTimeout(NAV_TIMEOUT);
     page.setDefaultTimeout(20_000);
+
+    // Observe the portal's own XHR/fetch JSON responses. The merchant frontend may
+    // load the statistics asynchronously, so scraping only visible labels is brittle.
+    const jsonResponses = [];
+    page.on('response', response => {
+      const request = response.request();
+      if (!['xhr', 'fetch'].includes(request.resourceType())) return;
+      const responseUrl = response.url();
+      if (!/carrybee\.com/i.test(responseUrl)) return;
+      const task = (async () => {
+        const contentType = response.headers()['content-type'] || '';
+        if (!/json/i.test(contentType)) return;
+        const payload = await response.json().catch(() => null);
+        if (!payload) return;
+        const stats = normalizeFraudPayload(payload);
+        jsonResponses.push({
+          status: response.status(),
+          path: safePath(responseUrl),
+          keys: topLevelKeys(payload),
+          stats
+        });
+      })();
+      pendingResponseTasks.push(task);
+    });
+    const pendingResponseTasks = [];
     await page.goto(buildFraudCheckerUrl(phone), { waitUntil: 'domcontentloaded' });
     await page.waitForLoadState('networkidle', { timeout: 12_000 }).catch(() => {});
     await page.waitForTimeout(2500);
+    await Promise.allSettled(pendingResponseTasks);
+
+    const networkStats = jsonResponses.find(item => item.stats && item.status >= 200 && item.status < 300);
+    if (networkStats) {
+      console.log('CarryBee JSON response matched:', JSON.stringify({ path: networkStats.path, status: networkStats.status, keys: networkStats.keys }));
+      return networkStats.stats;
+    }
 
     const currentUrl = page.url();
     const bodyText = await page.locator('body').innerText().catch(() => '');
@@ -77,7 +124,7 @@ async function lookupFraudStats(phone) {
 
     const stats = parseStats(bodyText);
     if (stats.totalOrders === null && stats.totalDelivery === null && stats.totalCancel === null && stats.deliverySuccessRatio === null) {
-      console.error('CarryBee page diagnostic:', JSON.stringify({ url: currentUrl, title: await page.title().catch(() => ''), bodyPreview: bodyText.slice(0, 1200), apiFallbackReason: apiResult.reason, apiStatus: apiResult.status }));
+      console.error('CarryBee page diagnostic:', JSON.stringify({ url: safePath(currentUrl), title: await page.title().catch(() => ''), bodyLength: bodyText.length, apiFallbackReason: apiResult.reason, apiStatus: apiResult.status, jsonResponses: jsonResponses.map(({ status, path, keys, stats }) => ({ status, path, keys, matched: Boolean(stats) })) }));
       throw new LookupError('PARSE_FAILED', 'CarryBee পেজ খুলেছে, কিন্তু দৃশ্যমান তথ্যের কাঠামো শনাক্ত করা যায়নি। Render Logs-এ diagnostic আছে।');
     }
     return stats;

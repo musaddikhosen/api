@@ -32,25 +32,51 @@ function firstNumber(obj, keys) {
 }
 
 function normalizeFraudPayload(payload) {
-  const d = payload?.data && typeof payload.data === 'object' ? payload.data : payload;
-  if (!d || typeof d !== 'object' || Array.isArray(d)) return null;
+  const candidates = [];
+  const seen = new Set();
+  function walk(value, depth = 0) {
+    if (!value || typeof value !== 'object' || depth > 7 || seen.has(value)) return;
+    seen.add(value);
+    if (!Array.isArray(value)) candidates.push(value);
+    for (const child of Object.values(value)) {
+      if (child && typeof child === 'object') walk(child, depth + 1);
+    }
+  }
+  walk(payload);
 
-  const totalDelivery = firstNumber(d, ['delivered', 'total_delivered', 'totalDelivery', 'total_delivery', 'success']);
-  const totalCancel = firstNumber(d, ['returned', 'cancelled', 'canceled', 'total_cancelled', 'total_canceled', 'totalCancel', 'total_cancel']);
-  let totalOrders = firstNumber(d, ['total', 'total_parcels', 'total_orders', 'totalOrders', 'orders']);
-  if (totalOrders === null && totalDelivery !== null && totalCancel !== null) totalOrders = totalDelivery + totalCancel;
+  for (const d of candidates) {
+    const totalDelivery = firstNumber(d, [
+      'delivered', 'total_delivered', 'totalDelivery', 'total_delivery',
+      'successful_delivery', 'success_delivery', 'success', 'total_success'
+    ]);
+    const totalCancel = firstNumber(d, [
+      'returned', 'cancelled', 'canceled', 'total_cancelled', 'total_canceled',
+      'totalCancel', 'total_cancel', 'total_returned', 'return', 'failed'
+    ]);
+    let totalOrders = firstNumber(d, [
+      'total', 'total_parcels', 'total_orders', 'totalOrders', 'orders',
+      'total_consignment', 'total_consignments', 'total_shipment', 'total_shipments'
+    ]);
+    if (totalOrders === null && totalDelivery !== null && totalCancel !== null) {
+      totalOrders = totalDelivery + totalCancel;
+    }
 
-  let ratio = firstNumber(d, ['delivery_success_ratio', 'success_ratio', 'deliverySuccessRatio', 'successRate', 'delivery_rate']);
-  if (ratio !== null) { if (ratio > 0 && ratio <= 1) ratio *= 100; ratio = `${Number(ratio.toFixed(2))}%`; }
-  else if (totalOrders !== null && totalOrders > 0 && totalDelivery !== null) ratio = `${Number(((totalDelivery / totalOrders) * 100).toFixed(2))}%`;
+    let ratio = firstNumber(d, [
+      'delivery_success_ratio', 'success_ratio', 'deliverySuccessRatio',
+      'successRate', 'delivery_rate', 'success_percentage', 'delivery_percentage'
+    ]);
+    if (ratio !== null) {
+      if (ratio > 0 && ratio <= 1) ratio *= 100;
+      ratio = `${Number(ratio.toFixed(2))}%`;
+    } else if (totalOrders !== null && totalOrders > 0 && totalDelivery !== null) {
+      ratio = `${Number(((totalDelivery / totalOrders) * 100).toFixed(2))}%`;
+    }
 
-  if (totalOrders === null && totalDelivery === null && totalCancel === null && ratio === null) return null;
-  return {
-    deliverySuccessRatio: ratio,
-    totalOrders,
-    totalDelivery,
-    totalCancel
-  };
+    if (totalOrders !== null || totalDelivery !== null || totalCancel !== null || ratio !== null) {
+      return { deliverySuccessRatio: ratio, totalOrders, totalDelivery, totalCancel };
+    }
+  }
+  return null;
 }
 
 function getBusinessId() {
