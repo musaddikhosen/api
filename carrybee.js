@@ -1,143 +1,155 @@
 'use strict';
-const { chromium } = require('playwright');
-const { buildFraudCheckerUrl } = require('./url');
-const { fetchFraudStatsFromApi, normalizeFraudPayload } = require('./carrybee-api');
-const { parseStats } = require('./stats');
 
-const MAX_CONCURRENT = Math.max(1, Number(process.env.MAX_CONCURRENT_LOOKUPS || 1));
-const NAV_TIMEOUT = Math.max(15_000, Number(process.env.NAVIGATION_TIMEOUT_MS || 60_000));
-let active = 0;
+const MERCHANT_ORIGIN = 'https://merchant.carrybee.com';
+const API_ORIGIN = 'https://api-merchant.carrybee.com';
+const DEFAULT_BUSINESS_ID = '30340';
 
-class LookupError extends Error {
-  constructor(code, publicMessage) { super(publicMessage); this.code = code; this.publicMessage = publicMessage; }
-}
-
-function getCookieHeader() {
-  const raw = process.env.CARRYBEE_COOKIE;
-  if (!raw) return [];
-  return raw.replace(/^Cookie:\s*/i, '').split(';').map(part => part.trim()).filter(Boolean).map(part => {
-    const i = part.indexOf('=');
-    if (i <= 0) return null;
-    return { name: part.slice(0, i).trim(), value: part.slice(i + 1).trim(), domain: 'merchant.carrybee.com', path: '/', secure: true, httpOnly: true, sameSite: 'Lax' };
-  }).filter(Boolean);
-}
-
-async function createContext(browser) {
-  const options = { viewport: { width: 1365, height: 900 }, locale: 'en-US' };
-  const state = process.env.CARRYBEE_STORAGE_STATE_JSON;
-  if (state) {
-    try { options.storageState = JSON.parse(state); }
-    catch { throw new LookupError('BAD_SESSION_CONFIG', 'Render-এর CARRYBEE_STORAGE_STATE_JSON Secret-এ বৈধ JSON নেই।'); }
+class CarryBeeError extends Error {
+  constructor(code, publicMessage, upstreamStatus = null) {
+    super(publicMessage); this.code = code; this.publicMessage = publicMessage; this.upstreamStatus = upstreamStatus;
   }
-  const context = await browser.newContext(options);
-  if (!state) {
-    const cookies = getCookieHeader();
-    if (!cookies.length) {
-      await context.close();
-      throw new LookupError('NOT_CONFIGURED', 'Render Environment-এ CARRYBEE_COOKIE অথবা CARRYBEE_STORAGE_STATE_JSON Secret সেট করা হয়নি।');
-    }
-    await context.addCookies(cookies);
-  }
-  return context;
 }
 
+function cookieFromEnv() {
+  const raw = (process.env.CARRYBEE_COOKIE || '').trim();
+  if (raw) return raw.replace(/^Cookie:\s*/i, '').trim();
+  const stateRaw = process.env.CARRYBEE_STORAGE_STATE_JSON;
+  if (!stateRaw) return '';
+  let state;
+  try { state = JSON.parse(stateRaw); }
+  catch { throw new CarryBeeError('BAD_SESSION_CONFIG', 'CARRYBEE_STORAGE_STATE_JSON বৈধ JSON নয়।'); }
+  return (state.cookies || [])
+    .filter(c => c && c.name && typeof c.value === 'string' && (!c.domain || /(^|\.)carrybee\.com$/i.test(c.domain.replace(/^\./, ''))))
+    .map(c => `${c.name}=${c.value}`).join('; ');
+}
 
-function safePath(rawUrl) {
+function businessId() {
+  const id = String(process.env.CARRYBEE_BUSINESS_ID || DEFAULT_BUSINESS_ID).trim();
+  if (!/^\d+$/.test(id)) throw new CarryBeeError('BAD_BUSINESS_ID', 'CARRYBEE_BUSINESS_ID শুধু সংখ্যা হতে হবে।');
+  return id;
+}
+
+function timeoutSignal(ms) {
+  return AbortSignal.timeout(Math.max(1000, Number(ms || 10000)));
+}
+
+async function safeFetch(url, cookie, referer, timeoutMs) {
   try {
-    const u = new URL(rawUrl);
-    return `${u.hostname}${u.pathname}`; // query strings may contain phone numbers/tokens
-  } catch { return 'unknown'; }
-}
-function topLevelKeys(payload) {
-  if (!payload || typeof payload !== 'object') return [];
-  return Object.keys(payload).slice(0, 30);
-}
-
-async function lookupFraudStats(phone) {
-  if (active >= MAX_CONCURRENT) throw new LookupError('BUSY', 'এই মুহূর্তে lookup চলছে। ১৫–৩০ সেকেন্ড পরে আবার চেষ্টা করুন।');
-  active++;
-  let browser;
-  let context;
-  try {
-    // Prefer the portal's JSON data endpoint. This avoids fragile text/label scraping.
-    const apiResult = await fetchFraudStatsFromApi(phone);
-    if (apiResult.ok) return apiResult.stats;
-    // A 401/403 from the guessed endpoint alone does NOT prove the session is
-    // invalid: the portal may require a CSRF header or use a different endpoint.
-    // Continue into the real browser page; only its redirect/login screen decides auth.
-    if (apiResult.reason === 'AUTH') {
-      console.log('Candidate API endpoint returned auth status; checking the merchant page in Chromium.');
-    }
-
-    // Fallback: render the actual merchant page and inspect its own XHR/fetch responses.
-    browser = await chromium.launch({ headless: true, args: ['--no-sandbox', '--disable-dev-shm-usage'] });
-    context = await createContext(browser);
-    const page = await context.newPage();
-    page.setDefaultNavigationTimeout(NAV_TIMEOUT);
-    page.setDefaultTimeout(20_000);
-
-    // Observe the portal's own XHR/fetch JSON responses. The merchant frontend may
-    // load the statistics asynchronously, so scraping only visible labels is brittle.
-    const jsonResponses = [];
-    page.on('response', response => {
-      const request = response.request();
-      if (!['xhr', 'fetch'].includes(request.resourceType())) return;
-      const responseUrl = response.url();
-      if (!/carrybee\.com/i.test(responseUrl)) return;
-      const task = (async () => {
-        const contentType = response.headers()['content-type'] || '';
-        if (!/json/i.test(contentType)) return;
-        const payload = await response.json().catch(() => null);
-        if (!payload) return;
-        const stats = normalizeFraudPayload(payload);
-        jsonResponses.push({
-          status: response.status(),
-          path: safePath(responseUrl),
-          keys: topLevelKeys(payload),
-          stats
-        });
-      })();
-      pendingResponseTasks.push(task);
+    return await fetch(url, {
+      method: 'GET', signal: timeoutSignal(timeoutMs), redirect: 'manual',
+      headers: {
+        'Accept': 'application/json, text/plain, */*',
+        'Cookie': cookie,
+        'Origin': MERCHANT_ORIGIN,
+        'Referer': referer,
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36'
+      }
     });
-    const pendingResponseTasks = [];
-    await page.goto(buildFraudCheckerUrl(phone), { waitUntil: 'domcontentloaded' });
-    await page.waitForLoadState('networkidle', { timeout: 12_000 }).catch(() => {});
-    await page.waitForTimeout(2500);
-    await Promise.allSettled(pendingResponseTasks);
-
-    const networkStats = jsonResponses.find(item => item.stats && item.status >= 200 && item.status < 300);
-    if (networkStats) {
-      console.log('CarryBee JSON response matched:', JSON.stringify({ path: networkStats.path, status: networkStats.status, keys: networkStats.keys }));
-      return networkStats.stats;
-    }
-
-    const currentUrl = page.url();
-    const bodyText = await page.locator('body').innerText().catch(() => '');
-    if (/login|signin|sign-in|auth/i.test(currentUrl) || /sign in to your account|merchant login|enter your password/i.test(bodyText)) {
-      throw new LookupError('NOT_LOGGED_IN', 'CarryBee Merchant Session পাওয়া যায়নি। Render-এর Cookie/Storage State পরীক্ষা করুন।');
-    }
-
-    const lower = bodyText.toLowerCase();
-    if (/no (data|record|history|parcel|result)|কোনো (তথ্য|রেকর্ড|ডেটা) পাওয়া যায়নি|not found/i.test(lower)) {
-      throw new LookupError('NO_RECORDS', 'এই নম্বরের জন্য CarryBee কোনো রেকর্ড দেখায়নি।');
-    }
-
-    const stats = parseStats(bodyText);
-    if (stats.totalOrders === null && stats.totalDelivery === null && stats.totalCancel === null && stats.deliverySuccessRatio === null) {
-      console.error('CarryBee page diagnostic:', JSON.stringify({ url: safePath(currentUrl), title: await page.title().catch(() => ''), bodyLength: bodyText.length, apiFallbackReason: apiResult.reason, apiStatus: apiResult.status, jsonResponses: jsonResponses.map(({ status, path, keys, stats }) => ({ status, path, keys, matched: Boolean(stats) })) }));
-      throw new LookupError('PARSE_FAILED', 'CarryBee পেজ খুলেছে, কিন্তু দৃশ্যমান তথ্যের কাঠামো শনাক্ত করা যায়নি। Render Logs-এ diagnostic আছে।');
-    }
-    return stats;
-  } catch (error) {
-    if (error instanceof LookupError) throw error;
-    if (error.name === 'TimeoutError' || error.name === 'AbortError') throw new LookupError('TIMEOUT', 'CarryBee পেজ থেকে উত্তর পেতে বেশি সময় লাগছে। পরে আবার চেষ্টা করুন।');
-    console.error('Lookup failure:', error.message);
-    throw new LookupError('UPSTREAM_ERROR', 'CarryBee সার্ভার বা Browser request ব্যর্থ হয়েছে। Render Logs পরীক্ষা করুন।');
-  } finally {
-    if (context) await context.close().catch(() => {});
-    if (browser) await browser.close().catch(() => {});
-    active--;
+  } catch (e) {
+    if (e.name === 'TimeoutError' || e.name === 'AbortError') throw new CarryBeeError('UPSTREAM_TIMEOUT', 'CarryBee সার্ভার উত্তর দিতে দেরি করছে।');
+    throw new CarryBeeError('UPSTREAM_NETWORK', 'Render সার্ভার CarryBee-এর সাথে সংযোগ করতে পারেনি।');
   }
 }
 
-module.exports = { lookupFraudStats };
+async function readJson(response) {
+  const text = await response.text();
+  try { return text ? JSON.parse(text) : null; } catch { return null; }
+}
+
+function asNumber(obj, names) {
+  for (const name of names) {
+    const v = obj?.[name];
+    if (v === undefined || v === null || v === '') continue;
+    const n = typeof v === 'string' ? Number(v.replace(/,/g, '').trim()) : Number(v);
+    if (Number.isFinite(n) && n >= 0) return n;
+  }
+  return null;
+}
+
+function normalize(payload) {
+  const nodes = [];
+  const seen = new Set();
+  const visit = (v, depth = 0) => {
+    if (!v || typeof v !== 'object' || depth > 8 || seen.has(v)) return;
+    seen.add(v);
+    if (!Array.isArray(v)) nodes.push(v);
+    for (const child of Object.values(v)) if (child && typeof child === 'object') visit(child, depth + 1);
+  };
+  visit(payload);
+  for (const d of nodes) {
+    const delivered = asNumber(d, ['delivered', 'total_delivered', 'totalDelivery', 'total_delivery', 'success', 'successful_delivery']);
+    const cancelled = asNumber(d, ['returned', 'cancelled', 'canceled', 'total_cancelled', 'total_canceled', 'totalCancel', 'total_cancel']);
+    let total = asNumber(d, ['total', 'total_parcels', 'total_orders', 'totalOrders', 'total_shipments', 'total_consignment']);
+    if (total === null && delivered !== null && cancelled !== null) total = delivered + cancelled;
+    let ratio = asNumber(d, ['delivery_success_ratio', 'success_ratio', 'deliverySuccessRatio', 'success_percentage', 'delivery_percentage']);
+    if (ratio !== null && ratio <= 1) ratio *= 100;
+    if (ratio === null && total > 0 && delivered !== null) ratio = delivered / total * 100;
+    if (total !== null || delivered !== null || cancelled !== null || ratio !== null) {
+      return {
+        deliverySuccessRatio: ratio === null ? null : `${Number(ratio.toFixed(2))}%`,
+        totalOrders: total, totalDelivery: delivered, totalCancel: cancelled
+      };
+    }
+  }
+  return null;
+}
+
+async function getSessionStatus(cookie) {
+  const url = `${MERCHANT_ORIGIN}/api/auth/session`;
+  const response = await safeFetch(url, cookie, `${MERCHANT_ORIGIN}/`, 9000);
+  const payload = await readJson(response);
+  const user = payload?.user || payload?.data?.user || null;
+  const id = user?.businessId || payload?.businessId || payload?.user?.business?.id || null;
+  const hasSession = response.ok && Boolean(user || id);
+  return { status: response.status, hasSession, businessId: id ? String(id) : null };
+}
+
+async function requestStats(phone, cookie, id) {
+  const url = `${API_ORIGIN}/api/v2/businesses/${encodeURIComponent(id)}/fraud-check/${encodeURIComponent(phone)}`;
+  const referer = `${MERCHANT_ORIGIN}/businesses/${id}/customers/fraud-checker?phone=${encodeURIComponent(phone)}`;
+  const response = await safeFetch(url, cookie, referer, process.env.API_TIMEOUT_MS || 15000);
+  const payload = await readJson(response);
+  if (response.status === 401 || response.status === 403) {
+    throw new CarryBeeError('NOT_LOGGED_IN', 'CarryBee API Session গ্রহণ করেনি। Render-এর Cookie Secret নতুন করে সেট করতে হবে।', response.status);
+  }
+  if (response.status === 404) throw new CarryBeeError('NO_RECORDS', 'CarryBee এই নম্বরের জন্য কোনো রেকর্ড দেয়নি।', 404);
+  if (response.status === 429) throw new CarryBeeError('RATE_LIMITED_UPSTREAM', 'CarryBee সাময়িকভাবে Request সীমিত করেছে। পরে আবার চেষ্টা করুন।', 429);
+  if (!response.ok) throw new CarryBeeError('UPSTREAM_HTTP', `CarryBee API HTTP ${response.status} রেসপন্স দিয়েছে।`, response.status);
+  const stats = normalize(payload?.data ?? payload);
+  if (!stats) {
+    const keys = payload && typeof payload === 'object' ? Object.keys(payload).slice(0, 20) : [];
+    throw new CarryBeeError('UNKNOWN_API_SCHEMA', `CarryBee API HTTP 200 দিয়েছে, কিন্তু পরিচিত Statistics Field পাওয়া যায়নি। Response keys: ${keys.join(', ') || '(none)'}`, response.status);
+  }
+  return stats;
+}
+
+async function checkCarryBee(phone) {
+  const cookie = cookieFromEnv();
+  if (!cookie) throw new CarryBeeError('NOT_CONFIGURED', 'Render Environment-এ CARRYBEE_COOKIE Secret যোগ করুন।');
+  const id = businessId();
+  return requestStats(phone, cookie, id);
+}
+
+async function getSafeDiagnostics() {
+  let cookie;
+  try { cookie = cookieFromEnv(); }
+  catch (e) { return { ok: false, version: '5.0.0', cookieConfigured: true, configValid: false, error: e.code }; }
+  if (!cookie) return { ok: false, version: '5.0.0', cookieConfigured: false, configValid: true, error: 'COOKIE_MISSING' };
+  try {
+    const session = await getSessionStatus(cookie);
+    return {
+      ok: session.hasSession,
+      version: '5.0.0', runtime: 'node-http-only', browserRequired: false,
+      cookieConfigured: true,
+      merchantSession: session.hasSession ? 'authenticated' : 'not_confirmed',
+      merchantSessionHttpStatus: session.status,
+      detectedBusinessId: session.businessId,
+      configuredBusinessId: businessId(),
+      apiHost: 'api-merchant.carrybee.com'
+    };
+  } catch (e) {
+    return { ok: false, version: '5.0.0', cookieConfigured: true, merchantSession: 'check_failed', error: e.code || 'NETWORK_ERROR' };
+  }
+}
+
+module.exports = { checkCarryBee, getSafeDiagnostics, normalize, cookieFromEnv };

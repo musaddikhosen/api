@@ -1,10 +1,14 @@
 {
   "name": "carrybee-fraud-checker",
-  "version": "2.0.0",
+  "version": "5.0.0",
   "private": true,
-  "description": "Multi-user CarryBee merchant fraud-check lookup service for Render",
+  "description": "HTTP-only CarryBee fraud checker for Render; no browser runtime required",
   "main": "server.js",
   "scripts": {"start": "node server.js", "test": "node --test"},
   "engines": {"node": ">=22"},
-  "dependencies": {"express": "^5.1.0", "express-rate-limit": "^8.1.0", "helmet": "^8.1.0", "playwright": "1.56.1"}
+  "dependencies": {
+    "express": "^5.1.0",
+    "express-rate-limit": "^8.1.0",
+    "helmet": "^8.1.0"
+  }
 }

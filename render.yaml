@@ -3,10 +3,12 @@ services:
     name: carrybee-fraud-checker
     runtime: docker
     plan: free
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
     healthCheckPath: /health
     autoDeploy: true
     envVars:
-      - key: MAX_CONCURRENT_LOOKUPS
-        value: "1"
       - key: RATE_LIMIT_PER_MINUTE
         value: "5"
+      - key: CARRYBEE_BUSINESS_ID
+        value: "30340"

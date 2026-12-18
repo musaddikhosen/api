@@ -1,7 +1,7 @@
-.git
+node_modules/
 .env
 .env.*
-node_modules
-browser-profile
-playwright/.cache
-*.zip
+!.env.example
+*.log
+playwright/.auth/
+storage-state.json
