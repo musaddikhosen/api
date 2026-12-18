@@ -1,0 +1,12 @@
+services:
+  - type: web
+    name: carrybee-fraud-checker
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: MAX_CONCURRENT_LOOKUPS
+        value: "1"
+      - key: RATE_LIMIT_PER_MINUTE
+        value: "5"
