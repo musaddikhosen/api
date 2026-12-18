@@ -34,7 +34,7 @@ app.get('/api/check', limiter, async (req, res) => {
     return res.json({ ok: true, phone, fetchedAt: new Date().toISOString(), data });
   } catch (error) {
     const code = error.code || 'UPSTREAM_ERROR';
-    const status = code === 'NOT_CONFIGURED' ? 503 : code === 'NOT_LOGGED_IN' ? 401 : code === 'BUSY' ? 429 : 502;
+    const status = code === 'NOT_CONFIGURED' ? 503 : code === 'NOT_LOGGED_IN' ? 401 : code === 'BUSY' ? 429 : code === 'NO_RECORDS' ? 404 : 502;
     return res.status(status).json({ ok: false, code, error: error.publicMessage || 'CarryBee থেকে তথ্য আনা যায়নি। কিছুক্ষণ পরে আবার চেষ্টা করুন।' });
   }
 });

@@ -28,3 +28,24 @@ test('builds the exact merchant URL when the configured URL already ends with ph
     else process.env.CARRYBEE_FRAUD_URL = old;
   }
 });
+
+const { normalizeFraudPayload, getBusinessId } = require('./carrybee-api');
+
+test('normalizes CarryBee JSON API response fields', () => {
+  assert.deepEqual(normalizeFraudPayload({ data: { total: 20, delivered: 17, returned: 3 } }), {
+    deliverySuccessRatio: '85%', totalOrders: 20, totalDelivery: 17, totalCancel: 3
+  });
+});
+
+test('normalizes alternative CarryBee API field names', () => {
+  assert.deepEqual(normalizeFraudPayload({ data: { total_parcels: '1,250', total_delivered: 1100, total_cancelled: 150 } }), {
+    deliverySuccessRatio: '88%', totalOrders: 1250, totalDelivery: 1100, totalCancel: 150
+  });
+});
+
+test('derives business ID from configured merchant URL', () => {
+  const old = process.env.CARRYBEE_FRAUD_URL;
+  process.env.CARRYBEE_FRAUD_URL = 'https://merchant.carrybee.com/businesses/30340/customers/fraud-checker?phone=';
+  try { assert.equal(getBusinessId(), '30340'); }
+  finally { if (old === undefined) delete process.env.CARRYBEE_FRAUD_URL; else process.env.CARRYBEE_FRAUD_URL = old; }
+});
